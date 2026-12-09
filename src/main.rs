@@ -98,9 +98,12 @@ unsafe extern "system" fn on_event(
         return;
     }
 
-    // Top-level normal windows only: must have a caption and no owner (e.g. dialogs)
+    // Top-level normal windows only: must have a caption, be resizable, and have no owner (e.g. dialogs)
     let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-    if style & WS_CAPTION != WS_CAPTION || !GetWindow(hwnd, GW_OWNER).is_null() {
+    if style & WS_CAPTION != WS_CAPTION
+        || style & WS_THICKFRAME == 0
+        || !GetWindow(hwnd, GW_OWNER).is_null()
+    {
         return;
     }
     if !handled.insert(hwnd as isize) {
