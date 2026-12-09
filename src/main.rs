@@ -2,12 +2,22 @@
 
 use std::collections::HashSet;
 use std::ptr::{null, null_mut};
-use std::sync::{Mutex, OnceLock};
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
 
 use windows_sys::w;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+};
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, INFINITE,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows_sys::Win32::UI::HiDpi::{
@@ -23,21 +33,15 @@ struct Rule {
 }
 
 const TEMPLATE: &str = "\
-# Hwize rules: one rule per line.
-# Format:  program.exe  width  height  [x  y]
+# Format: program.exe width height [x y]
+# Values are in pixels. If x y is omitted, the position is unchanged.
+# Lines starting with # are ignored. Changes apply to windows opened after saving.
 #
-# - program.exe: executable name of the program (not case-sensitive).
-# - width, height: outer window size in pixels, including borders.
-# - x, y (optional): window position. If omitted, the position is unchanged.
-# - Lines starting with # are ignored.
-# - Applied once when a window opens. Restart Hwize after editing this file.
-#
-# Examples:
 # notepad.exe 800 600
 # calc.exe 400 600 100 100
 ";
 
-static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
+static RULES: Mutex<Vec<Rule>> = Mutex::new(Vec::new());
 static HANDLED: Mutex<Option<HashSet<isize>>> = Mutex::new(None);
 
 fn parse_rules(text: &str) -> Vec<Rule> {
@@ -103,7 +107,8 @@ unsafe extern "system" fn on_event(
         return;
     }
     let Some(exe) = exe_name(hwnd) else { return };
-    let Some(rule) = RULES.get().unwrap().iter().find(|r| r.exe == exe) else {
+    let rules = RULES.lock().unwrap();
+    let Some(rule) = rules.iter().find(|r| r.exe == exe) else {
         return;
     };
     let (x, y, flags) = match rule.pos {
@@ -111,6 +116,29 @@ unsafe extern "system" fn on_event(
         None => (0, 0, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE),
     };
     SetWindowPos(hwnd, null_mut(), x, y, rule.width, rule.height, flags);
+}
+
+// Blocks on a directory change notification and reloads the rules after each change.
+fn watch_rules(dir: PathBuf, path: PathBuf) {
+    let dir: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let handle = FindFirstChangeNotificationW(
+            dir.as_ptr(),
+            0,
+            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return;
+        }
+        while WaitForSingleObject(handle, INFINITE) == WAIT_OBJECT_0 {
+            // Editors may save in several steps; wait until the write settles.
+            std::thread::sleep(Duration::from_millis(200));
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                *RULES.lock().unwrap() = parse_rules(&text);
+            }
+            FindNextChangeNotification(handle);
+        }
+    }
 }
 
 fn main() {
@@ -130,7 +158,8 @@ fn main() {
         let _ = std::fs::write(&path, TEMPLATE);
         TEMPLATE.to_string()
     });
-    RULES.set(parse_rules(&text)).ok();
+    *RULES.lock().unwrap() = parse_rules(&text);
+    std::thread::spawn(move || watch_rules(dir, path));
 
     unsafe {
         SetWinEventHook(
