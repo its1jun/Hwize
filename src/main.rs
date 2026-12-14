@@ -4,17 +4,21 @@ use std::collections::HashSet;
 use std::ptr::{null, null_mut};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use windows_sys::core::PCWSTR;
 use windows_sys::w;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT,
+    POINT, WAIT_OBJECT_0, WPARAM,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_FILE_NAME,
     FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
 };
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, INFINITE,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -22,6 +26,10 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows_sys::Win32::UI::Shell::{
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -43,6 +51,13 @@ const TEMPLATE: &str = "\
 
 static RULES: Mutex<Vec<Rule>> = Mutex::new(Vec::new());
 static HANDLED: Mutex<Option<HashSet<isize>>> = Mutex::new(None);
+
+// Tray icon: left click opens the rules file, right click shows a menu (Open settings / Exit).
+const WM_TRAY: u32 = WM_APP + 1;
+const ID_OPEN: usize = 1;
+const ID_EXIT: usize = 2;
+static SETTINGS_PATH: OnceLock<Vec<u16>> = OnceLock::new();
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 fn parse_rules(text: &str) -> Vec<Rule> {
     text.lines()
@@ -121,6 +136,122 @@ unsafe extern "system" fn on_event(
     SetWindowPos(hwnd, null_mut(), x, y, rule.width, rule.height, flags);
 }
 
+unsafe fn load_icon() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
+    // winres embeds assets/app.ico as resource ID 1.
+    let hinst = GetModuleHandleW(null());
+    let icon = LoadImageW(
+        hinst,
+        1usize as PCWSTR,
+        IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON),
+        GetSystemMetrics(SM_CYSMICON),
+        LR_SHARED,
+    );
+    if icon.is_null() {
+        LoadIconW(null_mut(), IDI_APPLICATION)
+    } else {
+        icon
+    }
+}
+
+unsafe fn notify_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = load_icon();
+    let mut tip = [0u16; 128];
+    for (dst, src) in tip.iter_mut().zip("Hwize".encode_utf16()) {
+        *dst = src;
+    }
+    nid.szTip = tip;
+    nid
+}
+
+unsafe fn add_tray_icon(hwnd: HWND) {
+    let nid = notify_data(hwnd);
+    Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+unsafe fn remove_tray_icon(hwnd: HWND) {
+    let nid = notify_data(hwnd);
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+unsafe fn open_settings(hwnd: HWND) {
+    let Some(path) = SETTINGS_PATH.get() else { return };
+    let r = ShellExecuteW(hwnd, w!("open"), path.as_ptr(), null(), null(), SW_SHOWNORMAL);
+    if (r as usize) <= 32 {
+        // No default editor for .txt: fall back to Notepad.
+        let mut params: Vec<u16> = vec![b'"' as u16];
+        params.extend_from_slice(&path[..path.len() - 1]);
+        params.push(b'"' as u16);
+        params.push(0);
+        ShellExecuteW(hwnd, w!("open"), w!("notepad.exe"), params.as_ptr(), null(), SW_SHOWNORMAL);
+    }
+}
+
+unsafe fn show_menu(hwnd: HWND) {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    AppendMenuW(menu, MF_STRING, ID_OPEN, w!("Open settings"));
+    AppendMenuW(menu, MF_STRING, ID_EXIT, w!("Exit"));
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    // Required so the menu closes when the user clicks elsewhere.
+    SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    match cmd as usize {
+        ID_OPEN => open_settings(hwnd),
+        ID_EXIT => {
+            DestroyWindow(hwnd);
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_TRAY => {
+            match lparam as u32 {
+                WM_LBUTTONUP => open_settings(hwnd),
+                WM_RBUTTONUP => show_menu(hwnd),
+                _ => {}
+            }
+            0
+        }
+        WM_DESTROY => {
+            remove_tray_icon(hwnd);
+            PostQuitMessage(0);
+            0
+        }
+        // Explorer restarted: the tray icon is gone, add it again.
+        _ if msg == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+            add_tray_icon(hwnd);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// Hidden top-level window (not message-only, so it still receives the TaskbarCreated broadcast).
+unsafe fn create_tray_window() -> HWND {
+    let hinst = GetModuleHandleW(null());
+    let class = w!("HwizeTray");
+    let mut wc: WNDCLASSW = std::mem::zeroed();
+    wc.lpfnWndProc = Some(wnd_proc);
+    wc.hInstance = hinst;
+    wc.lpszClassName = class;
+    RegisterClassW(&wc);
+    CreateWindowExW(0, class, w!("Hwize"), 0, 0, 0, 0, 0, null_mut(), null_mut(), hinst, null())
+}
+
 // Blocks on a directory change notification and reloads the rules after each change.
 fn watch_rules(dir: PathBuf, path: PathBuf) {
     let dir: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -162,9 +293,15 @@ fn main() {
         TEMPLATE.to_string()
     });
     *RULES.lock().unwrap() = parse_rules(&text);
+    let _ = SETTINGS_PATH.set(path.as_os_str().encode_wide().chain(Some(0)).collect());
     std::thread::spawn(move || watch_rules(dir, path));
 
     unsafe {
+        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+        let tray = create_tray_window();
+        if !tray.is_null() {
+            add_tray_icon(tray);
+        }
         SetWinEventHook(
             EVENT_OBJECT_DESTROY,
             EVENT_OBJECT_SHOW,
@@ -175,6 +312,9 @@ fn main() {
             WINEVENT_OUTOFCONTEXT,
         );
         let mut msg = std::mem::zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {}
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
 }
